@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
@@ -222,12 +223,12 @@ time.sleep(60)
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
-            self.config.wake_mode = "tcp"
-            self.config.wake_host, self.config.wake_port = listener.getsockname()
             self.config.backend_url = "http://127.0.0.1:"+str(server.server_port)+"/v1"
             self.config.health_url = self.config.backend_url+"/health"
             backend = Backend(self.config)
-            backend.wake()
+            host, port = listener.getsockname()
+            with patch("asr_gateway.core.WAKE_HOST", host), patch("asr_gateway.core.WAKE_PORT", port):
+                backend.wake()
             connection, _ = listener.accept()
             self.assertEqual(connection.recv(1), b"")
             connection.close()
@@ -301,9 +302,8 @@ time.sleep(60)
         self.assertIn('"errno": 111', output)
         self.assertNotIn("private-host-and-key", output)
 
-    def test_wake_failure_retries_within_one_startup_window(self):
+    def test_wake_failure_does_not_skip_startup_window(self):
         self.config.ready_timeout = 0.04
-        self.config.wake_retry_seconds = 0.005
         job_id = self.store.submit(AUDIO, TYPE)
         backend = FakeBackend()
         def wake():
@@ -313,7 +313,7 @@ time.sleep(60)
         started = time.monotonic()
         Dispatcher(self.store, backend).process(self.store.claim())
         self.assertGreaterEqual(time.monotonic()-started, self.config.ready_timeout)
-        self.assertGreater(backend.wakes, 1)
+        self.assertEqual(backend.wakes, 1)
         self.assertEqual(self.store.get(job_id)["attempts"], 1)
         self.assertEqual(self.store.get(job_id)["error"], "backend_not_ready")
 

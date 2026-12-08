@@ -159,9 +159,8 @@ Optional isolated wake diagnostic, if wake fails:
 
 ```sh
 docker compose exec -T gateway python - <<'PY'
-import os, socket
-with socket.create_connection(
-    (os.environ["ASR_WAKE_HOST"], int(os.environ["ASR_WAKE_PORT"])), timeout=5):
+import socket
+with socket.create_connection(("host.docker.internal", 9), timeout=5):
     pass
 print("TCP connection opened and closed")
 PY

@@ -1,4 +1,4 @@
-"""Durable queue, one dispatcher, and replaceable wake/backend adapters."""
+"""Durable transcription queue with a fixed host TCP wake signal."""
 import hashlib
 import json
 import logging
@@ -16,6 +16,8 @@ from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHand
 
 
 logger = logging.getLogger("asr_gateway")
+WAKE_HOST = "host.docker.internal"
+WAKE_PORT = 9
 
 
 def event(name, **fields):
@@ -41,19 +43,12 @@ class Config:
     health_url: str = ""
     backend_key: str = ""
     model: str = ""
-    wake_mode: str = "none"
-    wake_host: str = ""
-    wake_port: int = 9
-    wake_url: str = ""
-    wake_key: str = ""
-    wake_mac: str = ""
     ready_timeout: float = 180
     inference_timeout: float = 600
     sync_timeout: float = 180
     job_timeout: float = 1800
     retention: float = 3600
     poll_seconds: float = 2
-    wake_retry_seconds: float = 10
     session_seconds: int = 30 * 24 * 3600
     browser_username: str = "owner"
     browser_password: str = ""
@@ -77,17 +72,11 @@ class Config:
             raise ValueError("ASR_BROWSER_USERNAME must contain 1-128 characters")
         if self.browser_password and len(self.browser_password) < 16:
             raise ValueError("ASR_BROWSER_PASSWORD must contain at least 16 characters")
-        for url in [self.backend_url, self.health_url] + ([self.wake_url] if self.wake_mode == "http" else []):
+        for url in [self.backend_url, self.health_url]:
             parts = urlsplit(url)
             if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.fragment:
                 raise ValueError("Configure explicit HTTP(S) URLs without embedded credentials")
-        if self.wake_mode not in ("none", "tcp", "http", "wol"):
-            raise ValueError("Unsupported wake mode")
-        if self.wake_mode in ("tcp", "wol") and not self.wake_host:
-            raise ValueError("ASR_WAKE_HOST is required")
-        if self.wake_mode == "wol" and len(bytes.fromhex(self.wake_mac.replace(":", "").replace("-", ""))) != 6:
-            raise ValueError("Invalid Wake-on-LAN MAC")
-        for name in ("ready_timeout", "inference_timeout", "sync_timeout", "job_timeout", "retention", "poll_seconds", "wake_retry_seconds", "session_seconds", "max_attempts", "max_upload", "max_storage", "max_jobs"):
+        for name in ("ready_timeout", "inference_timeout", "sync_timeout", "job_timeout", "retention", "poll_seconds", "session_seconds", "max_attempts", "max_upload", "max_storage", "max_jobs"):
             if getattr(self, name) <= 0:
                 raise ValueError(name + " must be positive")
 
@@ -243,19 +232,9 @@ class Backend:
             return False
 
     def wake(self):
-        c = self.config
-        if c.wake_mode == "tcp":
-            with socket.create_connection((c.wake_host, c.wake_port), timeout=3):
-                pass  # Connection-only trigger; no guessed protocol bytes.
-        elif c.wake_mode == "http":
-            headers = {"Authorization": "Bearer " + c.wake_key} if c.wake_key else {}
-            with self.opener.open(Request(c.wake_url, data=b"", headers=headers, method="POST"), timeout=5):
-                pass
-        elif c.wake_mode == "wol":
-            mac = bytes.fromhex(c.wake_mac.replace(":", "").replace("-", ""))
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-                sock.sendto(b"\xff"*6 + mac*16, (c.wake_host, c.wake_port))
+        """The connection is the signal; send no payload and close immediately."""
+        with socket.create_connection((WAKE_HOST, WAKE_PORT), timeout=5):
+            pass
 
     def transcribe(self, job):
         headers = self.headers()
@@ -281,36 +260,28 @@ class Dispatcher:
         c = self.store.config
         stage = "readiness"
         try:
-            if not self.backend.ready():
-                deadline = min(time.monotonic()+c.ready_timeout, time.monotonic()+max(0, c.job_timeout-(time.time()-job["created"])))
-                wake_sent, next_wake = False, 0
-                last_detail = None
-                while not self.stop.is_set() and time.monotonic() < deadline:
-                    detail = getattr(self.backend, "readiness_detail", {})
-                    if detail != last_detail:
-                        event("backend_waiting", job_id=job["id"], attempt=job["attempts"], **detail)
-                        last_detail = dict(detail)
-                    if not wake_sent and time.monotonic() >= next_wake:
-                        try:
-                            self.backend.wake()
-                            wake_sent = True
-                            event("wake_sent", job_id=job["id"], mode=c.wake_mode)
-                        except (OSError, URLError) as error:
-                            # Wake delivery can be uncertain. Keep polling readiness
-                            # and retry wake inside this attempt's startup window.
-                            extra = {"wake_status": error.code} if isinstance(error, HTTPError) else connection_detail(error)
-                            event("wake_failed", job_id=job["id"], attempt=job["attempts"], **extra)
-                            if isinstance(error, HTTPError):
-                                error.close()
-                            next_wake = time.monotonic() + c.wake_retry_seconds
-                    if self.backend.ready():
-                        break
-                    self.stop.wait(c.poll_seconds)
-                else:
-                    if self.stop.is_set():
-                        return  # Leave the claim for startup recovery.
-                    self.store.fail(job, "backend_not_ready", retry=True, stage=stage, detail=getattr(self.backend, "readiness_detail", {}))
-                    return
+            # Poke before health checks: a proxy answering 200 must not suppress wake.
+            try:
+                self.backend.wake()
+                event("wake_sent", job_id=job["id"], attempt=job["attempts"], host=WAKE_HOST, port=WAKE_PORT)
+            except OSError as error:
+                event("wake_failed", job_id=job["id"], attempt=job["attempts"], host=WAKE_HOST, port=WAKE_PORT, **connection_detail(error))
+
+            deadline = min(time.monotonic()+c.ready_timeout, time.monotonic()+max(0, c.job_timeout-(time.time()-job["created"])))
+            last_detail = None
+            while not self.stop.is_set() and time.monotonic() < deadline:
+                if self.backend.ready():
+                    break
+                detail = getattr(self.backend, "readiness_detail", {})
+                if detail != last_detail:
+                    event("backend_waiting", job_id=job["id"], attempt=job["attempts"], **detail)
+                    last_detail = dict(detail)
+                self.stop.wait(c.poll_seconds)
+            else:
+                if self.stop.is_set():
+                    return  # Leave the claim for startup recovery.
+                self.store.fail(job, "backend_not_ready", retry=True, stage=stage, detail=getattr(self.backend, "readiness_detail", {}))
+                return
             stage = "transcription"
             self.store.transcribing(job)
             body, content_type, status = self.backend.transcribe(job)

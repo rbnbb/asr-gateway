@@ -16,7 +16,7 @@ Copy `.env.example` to `.env` and edit its placeholders. Generate a gateway key 
 - `ASR_HEALTH_URL`: a route that returns HTTP 200 only when Speaches is serving; normally `/health`. Test its behavior while the GPU host is asleep. A generic proxy landing page is not a readiness check.
 - `ASR_MODEL`: the existing Speaches model ID, not its display name.
 - `ASR_BACKEND_KEY`: the credential Speaches requires, if any. The gateway key is separate.
-- `ASR_WAKE_MODE=tcp`, `ASR_WAKE_HOST`, `ASR_WAKE_PORT=9`: connect and immediately close, matching a connection-triggered systemd wake socket. No MAC address is needed in this mode.
+- Wake is fixed: open and close a TCP connection to `host.docker.internal:9`. The Compose host-gateway mapping is already included; no wake environment variables are needed.
 
 The supplied `host.docker.internal:host-gateway` mapping is for Linux Docker. Verify it reaches the address on which your wake socket actually listens; custom bridge and rootless configurations may differ. The public example deliberately contains no actual host inventory.
 
@@ -75,7 +75,7 @@ Audio and metadata live in the same SQLite transaction, removing a separate file
 
 Inference may execute twice if a backend finishes but its response is lost. We guarantee neither exactly-once inference nor safe retry for arbitrary side-effecting workloads. This implementation is specifically for transcription.
 
-Transcription connection failures and selected transient HTTP statuses retry at most twice by default. A failed wake connection no longer immediately consumes an attempt: the dispatcher continues polling health and retries wake every `ASR_WAKE_RETRY_SECONDS` (default 10 seconds) within the readiness window. A successful wake trigger is not repeated within that window. Non-transient backend errors fail immediately. Error responses contain categories and status codes, not raw backend logs or URLs. A failing dispatcher makes the health endpoint return 503. Docker marks an unhealthy container but does not automatically restart it solely because of health status.
+Transcription connection failures and selected transient HTTP statuses retry at most twice by default. Each job attempt pokes the host socket once before checking Speaches health. A failed poke is logged, then the dispatcher still waits through the readiness window. A subsequent job attempt pokes again. Non-transient backend errors fail immediately. Error responses contain categories and status codes, not raw backend logs or URLs. A failing dispatcher makes the health endpoint return 503. Docker marks an unhealthy container but does not automatically restart it solely because of health status.
 
 Defaults: 25 MiB complete multipart request, 128 retained jobs, 256 MiB total retained payload, 180-second readiness wait, 600-second backend socket timeout, 30-minute job scheduling deadline, one-hour completed-result retention. All correspond to `ASR_` environment fields in `Config`; values are seconds or bytes. Network timeouts are socket inactivity bounds, not a hard total deadline against a backend that trickles response bytes indefinitely.
 
@@ -83,16 +83,9 @@ Audio is dropped from the live row after success. Failed uploads remain until th
 
 The API has one owner/key; browser sessions represent that same owner. Anybody holding the API key or an authenticated owner session can retrieve any known job ID. No multi-user isolation is claimed. There is no CORS access, no arbitrary request-supplied backend URL, no shell wake command, and no automatic shutdown of the GPU host. Protect the persistent volume as private data.
 
-## Wake adapters
+## Wake
 
-| Mode | Configuration | Behavior |
-| --- | --- | --- |
-| `tcp` | `ASR_WAKE_HOST`, `ASR_WAKE_PORT` | Open then close a TCP connection |
-| `http` | `ASR_WAKE_URL`, optional `ASR_WAKE_KEY` | HTTP POST to a fixed configured endpoint |
-| `wol` | `ASR_WAKE_HOST` (broadcast address), `ASR_WAKE_MAC`, `ASR_WAKE_PORT` | Send a UDP magic packet; verify Docker network delivery |
-| `none` | No wake settings | Only wait for backend readiness |
-
-Backend and wake HTTP requests use TLS verification, do not follow redirects, and ignore ambient HTTP proxy variables. Configure the direct reachable route and appropriate trusted certificate chain.
+Every job attempt opens a TCP connection to `host.docker.internal:9`, closes it without sending data, and then waits for Speaches. This is the synchronous equivalent of `open_connection` followed by `close` / `wait_closed`. `wake_sent` means the TCP connection succeeded, not proof that the GPU booted. Old `ASR_WAKE_*` settings are no longer used and can be removed from `.env`.
 
 ## Test and publish
 
@@ -104,7 +97,7 @@ ASR_NETWORK_TESTS=1 python3 -m unittest discover -s tests -v
 node --test tests/recorder.test.cjs
 ```
 
-The Node controller tests use DOM/fetch stubs and do not establish actual browser microphone or password-manager behavior. The second Python command also binds loopback sockets to exercise the real TCP wake adapter and HTTP forwarding. CI runs it and builds the container. Tests include forced process termination, stale attempts, transient and permanent backend failures, delayed readiness, retained requests after synchronous timeout, limits, authentication, and expiry.
+The Node controller tests use DOM/fetch stubs and do not establish actual browser microphone or password-manager behavior. The second Python command also binds loopback sockets to exercise the real TCP wake socket and HTTP forwarding. CI runs it and builds the container. Tests include forced process termination, stale attempts, transient and permanent backend failures, delayed readiness, retained requests after synchronous timeout, limits, authentication, and expiry.
 
 CI also runs `python tests/browser_login.py` using Playwright/Chromium and a temporary local HTTPS server. This regression reproduces native form failure under `Referrer-Policy: no-referrer`, then checks login, model selection, and session persistence with the actual application header. The application uses `same-origin`: `no-referrer` can cause native form POSTs to send `Origin: null`. The browser test does not automate the password-manager save popup or microphone recording.
 
@@ -126,4 +119,4 @@ docker compose exec gateway python -m asr_gateway.jobs JOB_ID
 
 Job events go to stdout and include job ID, attempt, elapsed time, state/stage, HTTP status, and exception class/errno where applicable. They exclude raw exception messages, backend addresses, credentials, audio, and transcription text. Events include `job_accepted`, `job_claimed`, `backend_waiting`, `wake_sent`, `wake_failed`, `job_transcribing`, `job_requeued`, `job_failed`, and `job_succeeded`. The read-only CLI displays job metadata and whether audio is retained, never payload contents. Logs only cover activity after deploying this version.
 
-`backend_connection_error` with `stage=transcription` means the inference request failed at the transport layer. `wake_failed` identifies the wake adapter separately and does not immediately fail the job. `backend_waiting` reports changes in health failure details; `backend_not_ready` means the readiness window expired. Use this evidence to distinguish a socket problem from an inference disconnect before changing timeouts.
+`backend_connection_error` with `stage=transcription` means the inference request failed at the transport layer. `wake_failed` identifies the wake socket separately and does not immediately fail the job. `backend_waiting` reports changes in health failure details; `backend_not_ready` means the readiness window expired. Use this evidence to distinguish a socket problem from an inference disconnect before changing timeouts.
