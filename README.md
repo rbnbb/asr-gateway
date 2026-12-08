@@ -24,7 +24,7 @@ The supplied `host.docker.internal:host-gateway` mapping is for Linux Docker. Ve
 docker compose up --build -d
 ```
 
-Set `PORT=8282` (or your chosen port) in `.env` to configure Gunicorn, the health check, and the Compose host/container port mapping together. The default is 8080. Remove older hardcoded `command`, `ports`, or health-check overrides that conflict with it. In your private Traefik labels, use `${PORT:-8080}` for the service target port. `EXPOSE` records the image default; runtime binding/publishing is controlled by `PORT` and Compose. The shell entry command uses `exec` so Gunicorn receives container signals directly.
+Set `PORT=8181` (or your chosen port) in `.env` to configure Gunicorn, the health check, and the Compose host/container port mapping together. The default is 8282. Remove older hardcoded `command`, `ports`, or health-check overrides that conflict with it. In your private Traefik labels, use `${PORT:-8282}` for the service target port. `EXPOSE` records the image default; runtime binding/publishing is controlled by `PORT` and Compose. The shell entry command uses `exec` so Gunicorn receives container signals directly.
 
 The example binds only to localhost on the selected port. Connect the service to your existing Traefik network and route HTTPS to the configured container port, or use the localhost port from a host-side proxy. A Traefik container cannot reach this service through its own localhost. Add your existing network configuration locally; it is intentionally not guessed here.
 

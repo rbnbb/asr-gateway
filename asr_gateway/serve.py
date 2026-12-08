@@ -33,6 +33,6 @@ if __name__ == "__main__":
         def log_message(self, *args):
             pass
 
-    with make_server("127.0.0.1", int(os.environ.get("PORT", "8080")), application,
+    with make_server("127.0.0.1", int(os.environ.get("PORT", "8282")), application,
                      server_class=ThreadedServer, handler_class=QuietHandler) as server:
         server.serve_forever()

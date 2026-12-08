@@ -12,3 +12,4 @@ data/
 *.wav
 *.mp3
 *.webm
+compose.override.yaml

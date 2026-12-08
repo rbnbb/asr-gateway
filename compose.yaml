@@ -4,9 +4,9 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
-      PORT: ${PORT:-8080}
+      PORT: ${PORT:-8282}
     ports:
-      - "127.0.0.1:${PORT:-8080}:${PORT:-8080}"
+      - "127.0.0.1:${PORT:-8282}:${PORT:-8282}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
